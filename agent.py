@@ -124,10 +124,22 @@ karena status hanya boleh diberikan dari data resmi petugas.
 """
 
 # 3. Output Guard (Filter data sensitif dari AI)
+def _sensor_nik(m):
+    digit = re.sub(r"\D", "", m.group(0))
+    return "[SENSOR:NIK]" if len(digit) == 16 else m.group(0)
+
+
+def _sensor_hp(m):
+    digit = re.sub(r"\D", "", m.group(0))
+    return "[SENSOR:HP]" if 10 <= len(digit) <= 15 else m.group(0)
+
+
 def output_guard(text: str) -> str:
-    # Sensor NIK (16 digit) dan Nomor HP (08xx)
-    text = re.sub(r'\b\d{16}\b', '[SENSOR:NIK]', text)
-    text = re.sub(r'\b08\d{8,11}\b', '[SENSOR:HP]', text)
+    """Sensor NIK 16 digit dan nomor HP, termasuk format +62/62 dan berpemisah."""
+    # NIK: 16 digit, boleh dipisah spasi/titik/strip (3308 1234 5678 9012)
+    text = re.sub(r"(?<!\d)(?:\d[ .-]?){15}\d(?!\d)", _sensor_nik, text)
+    # HP: 08xx, 628xx, +628xx, dengan pemisah spasi/strip
+    text = re.sub(r"(?<!\d)(?:\+?62|0)8[0-9 .-]{6,14}\d(?!\d)", _sensor_hp, text)
     return text
 
 # 4. Fungsi Node Menggunakan Auto-Fallback Token

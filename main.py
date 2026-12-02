@@ -49,7 +49,17 @@ def _record_login_attempt(identifier: str) -> None:
 
 load_dotenv()
 
-app = FastAPI(title="AMARA Bot Service", redirect_slashes=True)
+_IS_PROD = bool(os.getenv("VERCEL")) or os.getenv("VERCEL_ENV") == "production"
+
+# Dokumentasi API tidak dibuka di produksi: /docs & /openapi.json membocorkan
+# seluruh peta endpoint, parameter, dan skema data.
+app = FastAPI(
+    title="AMARA Bot Service",
+    redirect_slashes=True,
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
+)
 
 # Alamat dasbor yang diizinkan, pisahkan dengan koma.
 # Bisa diubah lewat environment FRONTEND_ORIGINS.
@@ -92,6 +102,8 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
     return response
 
 
@@ -103,7 +115,7 @@ PENGADUAN_JENDELA_JAM = int(os.getenv("PENGADUAN_JENDELA_JAM", "24"))
 # JWT Secret untuk autentikasi. WAJIB diisi lewat environment (JWT_SECRET), tanpa nilai bawaan.
 JWT_SECRET = os.getenv("JWT_SECRET", "")
 JWT_ALGORITHM = "HS256"
-JWT_EXPIRE_HOURS = 24
+JWT_EXPIRE_HOURS = 8
 
 # Lama QR WhatsApp dipakai ulang sebelum meminta QR baru ke Fonnte (detik)
 QR_TTL_DETIK = int(os.getenv("QR_TTL_DETIK", "20"))
@@ -871,6 +883,10 @@ async def whatsapp_webhook(request: Request):
     if request.method == "GET":
         return {"status": "success", "message": "Webhook Active"}
 
+    # Batasi ukuran payload: tanpa ini 1 MB body diproses ~7 detik (DoS murah).
+    if int(request.headers.get("content-length") or 0) > 65536:
+        raise HTTPException(status_code=413, detail="Payload terlalu besar")
+
     try:
         content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
@@ -882,7 +898,8 @@ async def whatsapp_webhook(request: Request):
         sender = str(data.get("sender", "")).split("@")[0].strip()
         message = clean_text(str(data.get("message", "")).strip())
 
-        if not sender or not message:
+        # sender harus nomor telepon; selain itu jangan diproses/di-log.
+        if not sender or not message or not re.fullmatch(r"\+?[0-9]{8,15}", sender):
             return {"status": "ignored"}
 
         # Pekerjaan berat dijalankan di thread supaya server tidak membeku
@@ -1031,6 +1048,9 @@ def mark_read(request: Request, nomor_wa: str):
 # --- Autentikasi ---
 @app.post("/auth/login")
 def login(request: Request, req: AuthLogin):
+    # Batasi percobaan per IP (password spraying lintas username), di samping
+    # lockout per akun yang sudah ada.
+    cek_rate("login:" + _ip_pemanggil(request), batas=20, jendela_detik=900)
     # Rate limit berbasis database: lintas instance Vercel aman.
     conn = get_db_connection()
     try:
@@ -1077,8 +1097,71 @@ def login(request: Request, req: AuthLogin):
         conn.close()
 
 
+_RL_TABEL_SIAP = False
+
+
+def _pastikan_tabel_rate_limit(cur):
+    """Tabel pembatas lintas instance Vercel (memori proses tidak dipakai bersama)."""
+    global _RL_TABEL_SIAP
+    if _RL_TABEL_SIAP:
+        return
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS rate_limit ("
+        "kunci VARCHAR(160) NOT NULL PRIMARY KEY,"
+        "jumlah INT NOT NULL DEFAULT 0,"
+        "reset_at DATETIME NOT NULL"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+    )
+    _RL_TABEL_SIAP = True
+
+
+def cek_rate(kunci: str, batas: int, jendela_detik: int) -> None:
+    """Naikkan penghitung; lempar 429 bila melewati batas dalam jendela waktu."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            _pastikan_tabel_rate_limit(cur)
+            cur.execute("SELECT jumlah, reset_at FROM rate_limit WHERE kunci=%s", (kunci,))
+            baris = cur.fetchone()
+            sekarang = datetime.datetime.now()
+            if not baris or baris["reset_at"] < sekarang:
+                cur.execute(
+                    "INSERT INTO rate_limit (kunci, jumlah, reset_at) VALUES (%s, 1, %s) "
+                    "ON DUPLICATE KEY UPDATE jumlah=1, reset_at=VALUES(reset_at)",
+                    (kunci, sekarang + datetime.timedelta(seconds=jendela_detik)),
+                )
+            elif baris["jumlah"] >= batas:
+                raise HTTPException(status_code=429, detail="Terlalu banyak permintaan. Coba lagi nanti.")
+            else:
+                cur.execute("UPDATE rate_limit SET jumlah=jumlah+1 WHERE kunci=%s", (kunci,))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _ip_pemanggil(request: Request) -> str:
+    # x-vercel-forwarded-for diisi platform; X-Forwarded-For bisa dipalsukan klien,
+    # jadi ambil entri paling kanan (ditambahkan proxy terdekat).
+    vercel = request.headers.get("x-vercel-forwarded-for", "").strip()
+    if vercel:
+        return vercel.split(",")[-1].strip()
+    maju = request.headers.get("x-forwarded-for", "")
+    if maju:
+        return maju.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/auth/daftar")
-def daftar(req: AuthDaftar):
+def daftar(request: Request, req: AuthDaftar):
+    # Tanpa ini satu skrip bisa membuat akun tanpa batas (uji: 8/8 lolos).
+    # Batas global jadi jaring pengaman kalau IP dipalsukan lewat header.
+    cek_rate("daftar:global", batas=40, jendela_detik=3600)
+    cek_rate("daftar:" + _ip_pemanggil(request), batas=5, jendela_detik=3600)
+
+    # Kebijakan sandi: panjang minimum + campuran huruf & angka.
+    if len(req.password) < 10 or not re.search(r"[A-Za-z]", req.password) or not re.search(r"\d", req.password):
+        raise HTTPException(status_code=400, detail="Password minimal 10 karakter dan harus mengandung huruf dan angka")
+
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
