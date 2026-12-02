@@ -868,7 +868,9 @@ def root():
 
 @app.post("/chat")
 def chat_manual(request: Request, req: ChatRequest):
-    validate_token(request)
+    # Hanya Super Admin: endpoint ini mengirim pesan AI ke nomor mana pun,
+    # tanpa pemeriksaan kepemilikan kontak (bukan alur dashboard normal).
+    wajib_super_admin(request)
     text_to_send = process_agent_response(req.nomor_wa, req.message)
     return {"status": "success", "reply": text_to_send}
 
@@ -945,7 +947,7 @@ def kirim_pesan_admin(request: Request, nomor_wa: str, body: PesanAdmin):
 
     # Petugas membalas: ambil alih percakapan agar bot berhenti menjawab
     set_mode(nomor_wa, "petugas")
-    _tandai_pemilik_chat(username, nomor_wa, body.petugas or username)
+    _tandai_pemilik_chat(username, nomor_wa, username)
     terkirim = kirim_fonnte(nomor_wa, teks)
     log_chat(nomor_wa, "admin", teks)
 
@@ -973,14 +975,23 @@ def ubah_mode(request: Request, nomor_wa: str, body: UbahMode):
 @app.get("/chat/kontak")
 @app.get("/api/chat/kontak")
 def list_kontak(request: Request):
-    validate_token(request)
+    username_pemanggil = validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             # Daftar kontak dibentuk dari chat_logs (semua nomor yang pernah
             # berkirim pesan), lalu digabung dengan kontak untuk mode percakapan.
             # COLLATE disamakan karena kedua tabel memakai collation berbeda.
-            cur.execute("""
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username_pemanggil,))
+            peran = (cur.fetchone() or {}).get("peran")
+            params = []
+            kepemilikan = ""
+            # Batasi visibilitas: non-Super-Admin hanya melihat kontak yang
+            # ditugaskan kepadanya (cegah IDOR daftar korban & isi pesan).
+            if peran != "Super Admin":
+                kepemilikan = " WHERE k.petugas_username=%s"
+                params.append(username_pemanggil)
+            cur.execute(f"""
                 SELECT c.nomor_wa,
                        COALESCE(k.mode, 'bot') AS mode,
                        COUNT(CASE WHEN c.pengirim = 'user' THEN 1 END) AS belumDibaca,
@@ -991,9 +1002,10 @@ def list_kontak(request: Request):
                 FROM chat_logs c
                 LEFT JOIN kontak k
                   ON k.nomor_wa COLLATE utf8mb4_general_ci = c.nomor_wa COLLATE utf8mb4_general_ci
+                {kepemilikan}
                 GROUP BY c.nomor_wa, k.mode
                 ORDER BY waktu DESC
-            """)
+            """, params)
             rows = cur.fetchall()
             result = []
             for r in rows:
@@ -1055,7 +1067,7 @@ def login(request: Request, req: AuthLogin):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, username, password_hash, status, failed_attempts, lockout_until FROM pengguna WHERE username=%s OR email=%s", (req.username, req.username))
+            cur.execute("SELECT id, username, password_hash, status, peran, failed_attempts, lockout_until FROM pengguna WHERE username=%s OR email=%s", (req.username, req.username))
             user = cur.fetchone()
 
             if not user:
@@ -1249,12 +1261,19 @@ def dashboard(request: Request):
 
 @app.get("/api/pengaduan")
 def list_pengaduan(request: Request, status: Optional[str] = None, kategori: Optional[str] = None):
-    validate_token(request)
+    username_pemanggil = validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            # Batasi visibilitas: Super Admin bebas; petugas/admin hanya melihat
+            # pengaduan yang ditugaskan kepadanya (cegah IDOR data korban).
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username_pemanggil,))
+            peran = (cur.fetchone() or {}).get("peran")
             sql = "SELECT * FROM pengaduan WHERE 1=1"
             params = []
+            if peran != "Super Admin":
+                sql += " AND (petugas_username=%s OR petugas_username IS NULL)"
+                params.append(username_pemanggil)
             if status:
                 sql += " AND status_penanganan=%s"
                 params.append(status)
@@ -1289,14 +1308,22 @@ def list_pengaduan(request: Request, status: Optional[str] = None, kategori: Opt
 
 @app.get("/api/pengaduan/{id}")
 def detail_pengaduan(request: Request, id: int):
-    validate_token(request)
+    username_pemanggil = validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username_pemanggil,))
+            peran = (cur.fetchone() or {}).get("peran")
             cur.execute("SELECT * FROM pengaduan WHERE id=%s", (id,))
             pengaduan = cur.fetchone()
             if not pengaduan:
                 raise HTTPException(status_code=404, detail="Pengaduan tidak ditemukan")
+            # Cegah IDOR: non-Super-Admin hanya boleh melihat pengaduan yang
+            # ditugaskan kepadanya atau yang belum ditugaskan (untuk triase).
+            if peran != "Super Admin":
+                pemilik = pengaduan.get("petugas_username")
+                if pemilik and pemilik != username_pemanggil:
+                    raise HTTPException(status_code=403, detail="Pengaduan ditangani petugas lain")
             cur.execute("SELECT * FROM riwayat_status WHERE id_pengaduan=%s ORDER BY waktu DESC", (id,))
             riwayat = cur.fetchall()
             return {
@@ -1333,13 +1360,27 @@ def detail_pengaduan(request: Request, id: int):
 
 @app.post("/api/pengaduan/{id}/status")
 def update_status_pengaduan(request: Request, id: int, body: UpdateStatus):
-    validate_token(request)
+    username_pemanggil = validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("UPDATE pengaduan SET status_penanganan=%s, updated_at=NOW() WHERE id=%s", (body.status, id))
+            # Cegah IDOR + integritas audit: hanya Super Admin atau petugas
+            # pemilik pengaduan yang boleh mengubah status. Nama petugas pada
+            # riwayat diambil dari token, bukan dari input (anti pemalsuan).
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username_pemanggil,))
+            peran = (cur.fetchone() or {}).get("peran")
+            cur.execute("SELECT petugas_username FROM pengaduan WHERE id=%s", (id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Pengaduan tidak ditemukan")
+            if peran != "Super Admin":
+                pemilik = row.get("petugas_username")
+                if pemilik and pemilik != username_pemanggil:
+                    raise HTTPException(status_code=403, detail="Pengaduan ditangani petugas lain")
+            cur.execute("UPDATE pengaduan SET status_penanganan=%s, updated_at=NOW(), petugas_username=COALESCE(petugas_username, %s) WHERE id=%s",
+                        (body.status, username_pemanggil, id))
             cur.execute("INSERT INTO riwayat_status (id_pengaduan, status, catatan, petugas) VALUES (%s, %s, %s, %s)",
-                        (id, body.status, body.catatan, body.petugas))
+                        (id, body.status, body.catatan, username_pemanggil))
             conn.commit()
 
             # Pemberitahuan WhatsApp ke pelapor (hanya jika NOTIF_STATUS_WA=true)
@@ -1608,9 +1649,9 @@ def qr_status(request: Request, refresh: int = 0):
     tidak meminta QR baru ke Fonnte terus-menerus. Tambahkan ?refresh=1 untuk
     memaksa QR baru (tetap ada jeda minimal 5 detik).
     Return {status, wa_status, qr, qr_link}."""
-    # QR = kunci pairing WhatsApp. Wajib login, kalau tidak siapa pun bisa
-    # memindai QR dan membajak nomor WA dinas.
-    validate_token(request)
+    # QR = kunci pairing WhatsApp. Wajib Super Admin: akun petugas yang bocor
+    # tidak boleh bisa memindai QR dan membajak nomor WA dinas.
+    wajib_super_admin(request)
     token = os.getenv("FONNTE_TOKEN", "")
     if not token:
         return {"status": "error", "wa_status": "offline", "qr": None, "qr_link": None,
