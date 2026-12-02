@@ -1,0 +1,3 @@
+ALTER TABLE pengguna 
+ADD COLUMN failed_attempts INT DEFAULT 0,
+ADD COLUMN lockout_until DATETIME DEFAULT NULL;

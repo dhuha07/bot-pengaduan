@@ -958,36 +958,48 @@ def mark_read(request: Request, nomor_wa: str):
 # --- Autentikasi ---
 @app.post("/auth/login")
 def login(request: Request, req: AuthLogin):
-    # Kunci rate limit berdasarkan username + alamat IP
-    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or "unknown"
-    identifier = f"{req.username.lower()}|{ip}"
-
-    _check_rate_limit_login(identifier)
-
+    # Rate limit berbasis database: lintas instance Vercel aman.
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM pengguna WHERE username=%s OR email=%s", (req.username, req.username))
+            cur.execute("SELECT id, username, password_hash, status, failed_attempts, lockout_until FROM pengguna WHERE username=%s OR email=%s", (req.username, req.username))
             user = cur.fetchone()
-            if not user or not bcrypt.checkpw(req.password.encode('utf-8'), user['password_hash'].encode('utf-8')):
-                _record_login_attempt(identifier)
-                # Pesan disamakan agar tidak membocorkan apakah username ada
-                raise HTTPException(status_code=401, detail="Username atau password salah")
-            if user['status'] != 'Aktif':
-                _record_login_attempt(identifier)
-                raise HTTPException(status_code=403, detail=f"Akun berstatus {user['status']}, hubungi Super Admin")
-            if not JWT_SECRET:
-                raise HTTPException(status_code=500, detail="Server belum dikonfigurasi (JWT_SECRET kosong)")
 
-            cur.execute("UPDATE pengguna SET terakhir_login=NOW() WHERE id=%s", (user['id'],))
+            if not user:
+                # Username tidak ada: tetap berikan jeda untuk mencegah enumerasi
+                time.sleep(1) 
+                raise HTTPException(status_code=401, detail="Username atau password salah")
+
+            # Cek Lockout
+            if user['lockout_until'] and datetime.datetime.now() < user['lockout_until']:
+                raise HTTPException(status_code=429, detail="Akun terkunci, coba lagi nanti.")
+
+            # Validasi Password
+            if not bcrypt.checkpw(req.password.encode('utf-8'), user['password_hash'].encode('utf-8')):
+                new_attempts = user['failed_attempts'] + 1
+                lockout = None
+                if new_attempts >= 5:
+                    lockout = datetime.datetime.now() + datetime.timedelta(minutes=10)
+                
+                cur.execute("UPDATE pengguna SET failed_attempts=%s, lockout_until=%s WHERE id=%s", (new_attempts, lockout, user['id']))
+                conn.commit()
+                raise HTTPException(status_code=401, detail="Username atau password salah")
+
+            # Login Sukses: Reset
+            cur.execute("UPDATE pengguna SET terakhir_login=NOW(), failed_attempts=0, lockout_until=NULL WHERE id=%s", (user['id'],))
             conn.commit()
 
-            # Login berhasil: bersihkan riwayat kegagalan
-            _login_attempts.pop(identifier, None)
+            if user['status'] != 'Aktif':
+                raise HTTPException(status_code=403, detail=f"Akun berstatus {user['status']}, hubungi Super Admin")
 
             payload = {"sub": user['username'], "peran": user['peran'], "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=JWT_EXPIRE_HOURS)}
             token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
-            return {"token": token, "pengguna": {"username": user['username'], "nama": user['nama'], "email": user['email'], "peran": user['peran']}}
+            
+            # Ambil data lengkap untuk respons
+            cur.execute("SELECT nama, email, peran FROM pengguna WHERE id=%s", (user['id'],))
+            full_user = cur.fetchone()
+            
+            return {"token": token, "pengguna": {"username": user['username'], "nama": full_user['nama'], "email": full_user['email'], "peran": full_user['peran']}}
     finally:
         conn.close()
 
