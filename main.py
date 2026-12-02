@@ -294,16 +294,37 @@ def validate_token(request: Request) -> str:
 
 
 def wajib_super_admin(request: Request) -> str:
-    """Login wajib dan akun harus aktif dengan peran Super Admin."""
-    username = validate_token(request)
+    """Login wajib dan akun harus aktif dengan peran Super Admin.
+    Memakai satu query gabungan supaya tidak ada double round-trip ke DB."""
+    if not JWT_SECRET:
+        raise HTTPException(status_code=500, detail="Server belum dikonfigurasi (JWT_SECRET kosong)")
+    auth = request.headers.get("Authorization", "")
+    if not auth.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Perlu login")
+    token = auth[7:].strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Sesi berakhir, silakan login kembali")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token tidak valid")
+    username = str(payload.get("sub", ""))
+    if not username:
+        raise HTTPException(status_code=401, detail="Token tidak valid")
+
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT peran, status FROM pengguna WHERE username=%s", (username,))
+            cur.execute(
+                "SELECT peran, status FROM pengguna WHERE username=%s",
+                (username,),
+            )
             u = cur.fetchone()
     finally:
         conn.close()
-    if not u or u["status"] != "Aktif" or u["peran"] != "Super Admin":
+    if not u or u["status"] != "Aktif":
+        raise HTTPException(status_code=401, detail="Akun tidak aktif")
+    if u["peran"] != "Super Admin":
         raise HTTPException(status_code=403, detail="Hanya Super Admin yang boleh melakukan ini")
     return username
 
