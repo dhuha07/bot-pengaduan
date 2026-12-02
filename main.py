@@ -1,24 +1,40 @@
+
+from html import escape
+
+def safe_html(text: str) -> str:
+    return escape(text)
 import datetime
+import hmac
 import json
 import os
 import re
 import time
+from typing import Optional
+
 import bcrypt
 import jwt
 import pymysql
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 load_dotenv()
 
 app = FastAPI(title="AMARA Bot Service", redirect_slashes=True)
 
-# Alamat dasbor yang diizinkan, pisahkan dengan koma. Contoh: http://localhost:5173
-ALLOWED_ORIGINS = ["*"]  # Perlonggar sementara untuk tes koneksi
+# Alamat dasbor yang diizinkan, pisahkan dengan koma.
+# Bisa diubah lewat environment FRONTEND_ORIGINS.
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "FRONTEND_ORIGINS",
+        "https://amara-frontend-gamma.vercel.app,http://localhost:5173",
+    ).split(",")
+    if o.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -41,8 +57,8 @@ LOG_DI_MAIN = os.getenv("LOG_DI_MAIN", "true").lower() == "true"
 # Pesan dalam rentang ini dianggap kelanjutan pengaduan yang sama
 PENGADUAN_JENDELA_JAM = int(os.getenv("PENGADUAN_JENDELA_JAM", "24"))
 
-# JWT Secret untuk autentikasi
-JWT_SECRET = os.getenv("JWT_SECRET", "amara-secret-key-ganti-produksi")
+# JWT Secret untuk autentikasi. WAJIB diisi lewat environment (JWT_SECRET), tanpa nilai bawaan.
+JWT_SECRET = os.getenv("JWT_SECRET", "")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24
 
@@ -52,31 +68,45 @@ QR_TTL_DETIK = int(os.getenv("QR_TTL_DETIK", "20"))
 # dan hilang saat cold start, jadi ini bersifat best-effort.
 _qr_cache = {"qr": None, "waktu": 0.0}
 
+# Cache status WhatsApp: sidebar bertanya sering, Fonnte cukup ditanya sekali per periode
+WA_STATUS_TTL_DETIK = int(os.getenv("WA_STATUS_TTL_DETIK", "30"))
+_wa_cache = {"status": "offline", "waktu": 0.0}
+
+# Opsional: isi WEBHOOK_SECRET di Vercel agar hanya Fonnte yang bisa memanggil webhook.
+# Jika diisi, ubah URL webhook di Fonnte menjadi .../whatsapp?key=ISI_SECRET
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
 
 class AuthLogin(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class AuthDaftar(BaseModel):
-    nama: str
-    username: str
-    email: str
-    password: str
+    nama: str = Field(min_length=2, max_length=100)
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class ChatRequest(BaseModel):
-    nomor_wa: str
-    message: str
+    nomor_wa: str = Field(min_length=8, max_length=20, pattern=r"^\+?[0-9]{8,15}$")
+    message: str = Field(min_length=1, max_length=4000)
 
 
 class PesanAdmin(BaseModel):
-    teks: str
-    petugas: Optional[str] = None
+    teks: str = Field(min_length=1, max_length=4000)
+    petugas: Optional[str] = Field(default=None, max_length=100)
 
 
 class UbahMode(BaseModel):
-    mode: str  # "bot" atau "petugas"
+    mode: str = Field(pattern=r"^(bot|petugas)$")
+
+
+class UpdateStatus(BaseModel):
+    status: str = Field(min_length=1, max_length=50)
+    catatan: str = Field(default="", max_length=2000)
+    petugas: str = Field(min_length=1, max_length=100)
 
 
 def get_db_connection():
@@ -99,17 +129,10 @@ def get_db_connection():
             cursorclass=pymysql.cursors.DictCursor
         )
     except Exception as e:
-        print(f"[DB ERROR] Gagal ke {host}, mencoba localhost: {e}")
-        return pymysql.connect(
-            host="localhost",
-            user="root",
-            password="",
-            database="db_pengaduan",
-            port=3306,
-            charset="utf8mb4",
-            connect_timeout=5,
-            cursorclass=pymysql.cursors.DictCursor
-        )
+        # Jangan fallback ke localhost root tanpa password: di produksi itu
+        # berarti menyambung ke DB lain secara diam-diam. Gagal saja.
+        print(f"[DB ERROR] koneksi database gagal: {type(e).__name__}")
+        raise
 
 
 def clean_text(raw: str) -> str:
@@ -130,8 +153,67 @@ def clean_text(raw: str) -> str:
 
 
 # ---------------------------------------------------------------
+# Pemeriksaan login (JWT)
+# ---------------------------------------------------------------
+def validate_token(request: Request) -> str:
+    """Wajib login: periksa token JWT dari header 'Authorization: Bearer <token>'.
+    Mengembalikan username pemilik token."""
+    if not JWT_SECRET:
+        raise HTTPException(status_code=500, detail="Server belum dikonfigurasi (JWT_SECRET kosong)")
+    auth = request.headers.get("Authorization", "")
+    if not auth.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Perlu login")
+    token = auth[7:].strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Sesi berakhir, silakan login kembali")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Token tidak valid")
+    username = str(payload.get("sub", ""))
+    if not username:
+        raise HTTPException(status_code=401, detail="Token tidak valid")
+
+    # Token berlaku 24 jam: pastikan akun masih ada dan masih Aktif.
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM pengguna WHERE username=%s", (username,))
+            u = cur.fetchone()
+    finally:
+        conn.close()
+    if not u or u["status"] != "Aktif":
+        raise HTTPException(status_code=401, detail="Akun tidak aktif")
+    return username
+
+
+def wajib_super_admin(request: Request) -> str:
+    """Login wajib dan akun harus aktif dengan peran Super Admin."""
+    username = validate_token(request)
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT peran, status FROM pengguna WHERE username=%s", (username,))
+            u = cur.fetchone()
+    finally:
+        conn.close()
+    if not u or u["status"] != "Aktif" or u["peran"] != "Super Admin":
+        raise HTTPException(status_code=403, detail="Hanya Super Admin yang boleh melakukan ini")
+    return username
+
+
+# ---------------------------------------------------------------
 # Pencatatan pesan dan mode percakapan
 # ---------------------------------------------------------------
+
+def mask_data(teks: str) -> str:
+    if not teks: return teks
+    # Sensor NIK (16 digit)
+    teks = re.sub(r'\d{16}', '****-****-****-****', teks)
+    # Sensor nomor HP sederhana
+    teks = re.sub(r'08\d{8,11}', '08********', teks)
+    return teks
+
 def log_chat(nomor_wa: str, pengirim: str, pesan: str, response_ms: Optional[int] = None):
     """Catat pesan ke chat_logs. pengirim: user | bot | admin."""
     if not LOG_DI_MAIN:
@@ -142,7 +224,7 @@ def log_chat(nomor_wa: str, pengirim: str, pesan: str, response_ms: Optional[int
             cursor.execute(
                 "INSERT INTO chat_logs (nomor_wa, pengirim, pesan, response_time_ms) "
                 "VALUES (%s, %s, %s, %s)",
-                (str(nomor_wa), pengirim, pesan, response_ms),
+                (str(nomor_wa), pengirim, mask_data(pesan), response_ms),
             )
             conn.commit()
         conn.close()
@@ -199,6 +281,224 @@ def kirim_fonnte(nomor_wa: str, teks: str) -> bool:
     except Exception as e:
         print(f"[FONNTE ERROR]: {e}")
         return False
+
+
+def _device_terhubung(j: dict) -> bool:
+    """True jika respons /device Fonnte menandakan device sudah terhubung."""
+    if not isinstance(j, dict):
+        return False
+    if j.get("device_status") in ("connect", "connected"):
+        return True
+    data = j.get("data")
+    if isinstance(data, list):
+        for d in data:
+            if isinstance(d, dict) and (
+                d.get("device_status") in ("connect", "connected")
+                or d.get("status") in ("connect", "connected")
+            ):
+                return True
+    return False
+
+
+def _status_wa_fonnte() -> str:
+    """Status WhatsApp dari Fonnte, di-cache supaya tidak memanggil Fonnte tiap polling."""
+    token = os.getenv("FONNTE_TOKEN", "")
+    if not token:
+        print("[FONNTE] FONNTE_TOKEN kosong di environment")
+        return "offline"
+
+    sekarang = time.time()
+    if sekarang - _wa_cache["waktu"] < WA_STATUS_TTL_DETIK:
+        return _wa_cache["status"]
+
+    status = "offline"
+    try:
+        r = requests.post(
+            "https://api.fonnte.com/device",
+            headers={"Authorization": token},
+            timeout=4,
+        )
+        print(f"[FONNTE DEVICE] http={r.status_code} body={r.text[:300]}")
+        if r.status_code == 200 and _device_terhubung(r.json()):
+            status = "online"
+    except Exception as e:
+        print(f"[FONNTE DEVICE ERROR]: {e}")
+
+    _wa_cache["status"] = status
+    _wa_cache["waktu"] = sekarang
+    return status
+
+
+# ---------------------------------------------------------------
+# Status laporan untuk pelapor (dibaca langsung dari database)
+# ---------------------------------------------------------------
+WIB = datetime.timezone(datetime.timedelta(hours=7))
+# Zona waktu data di database (Aiven bawaannya UTC = 0).
+# Ubah lewat environment DB_UTC_OFFSET_JAM jika berbeda.
+DB_TZ = datetime.timezone(datetime.timedelta(hours=int(os.getenv("DB_UTC_OFFSET_JAM", "0"))))
+_BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+# Kirim WhatsApp otomatis ke pelapor saat petugas mengubah status (BAWAAN: MATI)
+NOTIF_STATUS_WA = os.getenv("NOTIF_STATUS_WA", "false").lower() == "true"
+NOTIF_STATUS_DAFTAR = {
+    s.strip().lower()
+    for s in os.getenv("NOTIF_STATUS_DAFTAR", "selesai").split(",")
+    if s.strip()
+}
+
+# Pesan yang menanyakan status laporan
+_KATA_BENDA = r"(?:laporan|pengaduan|aduan|kasus)"
+_POLA_CEK_STATUS = re.compile(
+    "|".join([
+        rf"status\s+{_KATA_BENDA}",
+        rf"cek\s+(?:status\s+)?{_KATA_BENDA}",
+        rf"(?:perkembangan|progres|progress|kelanjutan|tindak\s*lanjut)\s+{_KATA_BENDA}",
+        rf"(?:bagaimana|gimana|gmn)\s+(?:dengan\s+|nasib\s+)?{_KATA_BENDA}",
+        rf"{_KATA_BENDA}\s+(?:saya|ku|aku)\s+(?:sampai|bagaimana|gimana|gmn)",
+        rf"{_KATA_BENDA}\s+(?:saya|ku|aku)\s+(?:sudah|udah)\s+(?:selesai|ditangani|diproses|ditindak\w*|dibalas|diterima)",
+        rf"(?:apakah|apa)\s+{_KATA_BENDA}\s+(?:saya\s+)?(?:sudah|udah)",
+        rf"sampai\s+mana\s+(?:{_KATA_BENDA}|proses)",
+        r"sudah\s+sampai\s+mana",
+    ]),
+    re.IGNORECASE,
+)
+# Pesan bernada darurat tidak dijawab dengan template status; tetap ke AI
+_POLA_BAHAYA = re.compile(
+    r"memukul|dipukul|pukul|menganiaya|dianiaya|mengancam|diancam|ancam|darurat|tolong|bahaya"
+    r"|berdarah|membunuh|bunuh|perkosa|diperkosa|cabul|dicabuli|sekarang\s+juga",
+    re.IGNORECASE,
+)
+
+
+def minta_cek_status(pesan: str) -> bool:
+    pesan = (pesan or "").strip()
+    if not pesan or len(pesan) > 160:
+        return False
+    if _POLA_BAHAYA.search(pesan):
+        return False
+    return bool(_POLA_CEK_STATUS.search(pesan))
+
+
+def _ke_wib(dt):
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=DB_TZ)
+    return dt.astimezone(WIB)
+
+
+def _tanggal(dt) -> str:
+    d = _ke_wib(dt)
+    return f"{d.day} {_BULAN[d.month - 1]} {d.year}" if d else ""
+
+
+def kode_pengaduan(id_pengaduan, dibuat) -> str:
+    """Kode seperti yang tampil di dasbor, misalnya PGD-2026-0017.
+    Jika format di dasbor berbeda, ubah baris return di bawah ini."""
+    d = _ke_wib(dibuat)
+    tahun = d.year if d else datetime.datetime.now(WIB).year
+    return f"PGD-{tahun}-{int(id_pengaduan):04d}"
+
+
+def _varian_nomor(nomor_wa: str) -> list:
+    """Nomor yang sama bisa tersimpan sebagai 62xxx atau 0xxx."""
+    n = re.sub(r"\D", "", str(nomor_wa))
+    varian = {n}
+    if n.startswith("62"):
+        varian.add("0" + n[2:])
+    elif n.startswith("0"):
+        varian.add("62" + n[1:])
+    return sorted(v for v in varian if v)
+
+
+def ambil_status_laporan(nomor_wa: str, batas: int = 3) -> list:
+    varian = _varian_nomor(nomor_wa)
+    if not varian:
+        return []
+    marker = ", ".join(["%s"] * len(varian))
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT p.id, p.kategori_kasus, p.status_penanganan, p.created_at,
+                       (SELECT r.waktu FROM riwayat_status r
+                         WHERE r.id_pengaduan = p.id
+                           AND COALESCE(r.petugas, '') <> 'AMARA Bot'
+                         ORDER BY r.waktu DESC, r.id DESC LIMIT 1) AS update_petugas
+                FROM pengaduan p
+                WHERE p.nomor_wa IN ({marker})
+                ORDER BY p.created_at DESC
+                LIMIT %s
+                """,
+                tuple(varian) + (batas,),
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def susun_balasan_status(rows: list) -> str:
+    if not rows:
+        return (
+            "Halo, saya AMARA dari DPMP4KB Kota Magelang. Kami belum menemukan laporan atas "
+            "nomor WhatsApp ini. Jika Anda ingin melapor, silakan ceritakan kejadiannya, kami siap membantu.\n\n"
+            "Jika Anda dalam bahaya, segera hubungi 112."
+        )
+
+    bagian = ["Halo, saya AMARA dari DPMP4KB Kota Magelang. Berikut status laporan Anda:"]
+    for r in rows:
+        kode = kode_pengaduan(r["id"], r["created_at"])
+        kategori = f" ({r['kategori_kasus']})" if r.get("kategori_kasus") else ""
+        status = (r.get("status_penanganan") or "").strip()
+        st = status.lower()
+        tgl = _tanggal(r.get("update_petugas"))
+
+        if st == "selesai":
+            ket = "Laporan ini telah dinyatakan *SELESAI* oleh petugas" + (f" pada {tgl}." if tgl else ".")
+        elif st == "diproses":
+            if tgl:
+                ket = f"Laporan ini *sedang diproses*. Pembaruan terakhir dari petugas: {tgl}."
+            else:
+                ket = (
+                    "Laporan ini *sedang diproses*. Petugas belum memberikan pembaruan, "
+                    "namun laporan Anda tercatat di sistem kami."
+                )
+        elif st == "ditolak":
+            ket = (
+                "Laporan ini *belum dapat kami tindaklanjuti*. Silakan hubungi petugas kami "
+                "untuk penjelasan dan arahan ke layanan lain yang sesuai."
+            )
+        else:
+            ket = f"Status saat ini: *{status or 'belum diketahui'}*."
+        bagian.append(f"*{kode}*{kategori}\n{ket}")
+
+    bagian.append(
+        "Jika ada informasi tambahan, silakan kirim di sini. "
+        "Jika Anda dalam bahaya, segera hubungi 112."
+    )
+    return "\n\n".join(bagian)
+
+
+def balasan_status(nomor_wa: str) -> str:
+    try:
+        return susun_balasan_status(ambil_status_laporan(nomor_wa))
+    except Exception as e:
+        print(f"[STATUS ERROR] {e}")
+        return "Maaf, kami belum dapat memeriksa status laporan Anda saat ini. Silakan coba lagi beberapa saat lagi."
+
+
+def teks_notifikasi_status(kode: str, status: str) -> str:
+    if (status or "").strip().lower() == "selesai":
+        return (
+            f"Halo, saya AMARA dari DPMP4KB Kota Magelang. Laporan Anda *{kode}* telah dinyatakan "
+            "*SELESAI* oleh petugas. Jika Anda masih membutuhkan bantuan atau ada kejadian baru, "
+            "silakan kabari kami di sini. Jika Anda dalam bahaya, segera hubungi 112."
+        )
+    return (
+        f"Halo, saya AMARA dari DPMP4KB Kota Magelang. Status laporan Anda *{kode}* kini: *{status}*. "
+        "Balas pesan ini jika Anda ingin menanyakan perkembangan laporan."
+    )
 
 
 # ---------------------------------------------------------------
@@ -347,44 +647,33 @@ def process_agent_response(sender: str, raw_message: str) -> str:
 
 # ---------------------------------------------------------------
 # Endpoint
+# Catatan: endpoint yang memakai database/HTTP ditulis dengan "def" (bukan "async def")
+# supaya FastAPI menjalankannya di thread terpisah dan server tidak membeku.
 # ---------------------------------------------------------------
 @app.get("/")
-async def root():
-    token = os.getenv("FONNTE_TOKEN", "")
-    wa_status = "offline"
-    if token:
-        try:
-            r = requests.post(
-                "https://api.fonnte.com/device",
-                headers={"Authorization": token},
-                timeout=5,
-            )
-            print(f"[FONNTE DEVICE] http={r.status_code} body={r.text[:300]}")
-            if r.status_code == 200:
-                j = r.json()
-                if j.get("device_status") in ("connect", "connected"):
-                    wa_status = "online"
-        except Exception as e:
-            print(f"[FONNTE DEVICE ERROR]: {e}")
-    else:
-        print("[FONNTE] FONNTE_TOKEN kosong di environment")
-
+def root():
     return {
         "status": "online",
-        "wa_status": wa_status,
+        "wa_status": _status_wa_fonnte(),
         "service": "AMARA Bot API",
         "version": "1.2.1",
     }
 
 
 @app.post("/chat")
-async def chat_manual(req: ChatRequest):
+def chat_manual(request: Request, req: ChatRequest):
+    validate_token(request)
     text_to_send = process_agent_response(req.nomor_wa, req.message)
     return {"status": "success", "reply": text_to_send}
 
 
 @app.api_route("/whatsapp", methods=["GET", "POST"])
 async def whatsapp_webhook(request: Request):
+    # Fail-closed: webhook selalu butuh secret yang cocok.
+    kunci = request.query_params.get("key", "")
+    if not WEBHOOK_SECRET or not hmac.compare_digest(kunci, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Akses ditolak: Secret tidak valid")
+
     if request.method == "GET":
         return {"status": "success", "message": "Webhook Active"}
 
@@ -402,31 +691,42 @@ async def whatsapp_webhook(request: Request):
         if not sender or not message:
             return {"status": "ignored"}
 
-        # Catat pesan pelapor
-        log_chat(sender, "user", message)
+        # Pekerjaan berat dijalankan di thread supaya server tidak membeku
+        await run_in_threadpool(log_chat, sender, "user", message)
 
         # Jika sedang ditangani petugas, bot tidak membalas
-        if get_mode(sender) == "petugas":
+        if (await run_in_threadpool(get_mode, sender)) == "petugas":
             return {"status": "diteruskan_ke_petugas"}
 
+        # Pelapor menanyakan status laporan: jawab dari database, bukan dari AI
+        if minta_cek_status(message):
+            mulai = time.time()
+            text_to_send = await run_in_threadpool(balasan_status, sender)
+            durasi_ms = int((time.time() - mulai) * 1000)
+            await run_in_threadpool(log_chat, sender, "bot", text_to_send, durasi_ms)
+            await run_in_threadpool(kirim_fonnte, sender, text_to_send)
+            return {"status": "processed_status"}
+
         mulai = time.time()
-        text_to_send = process_agent_response(sender, message)
+        text_to_send = await run_in_threadpool(process_agent_response, sender, message)
         durasi_ms = int((time.time() - mulai) * 1000)
 
-        log_chat(sender, "bot", text_to_send, durasi_ms)
-        kirim_fonnte(sender, text_to_send)
+        await run_in_threadpool(log_chat, sender, "bot", text_to_send, durasi_ms)
+        await run_in_threadpool(kirim_fonnte, sender, text_to_send)
 
         return {"status": "processed"}
 
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "detail": str(e)}
+        print(f"[WEBHOOK ERROR]: {e}")
+        return {"status": "error"}
 
 
-# --- Endpoint untuk dasbor admin ---
-# PERINGATAN: endpoint di bawah BELUM dilindungi login. Jangan di-deploy
-# ke internet sebelum autentikasi dibuat. Pakai hanya di komputer sendiri.
+# --- Endpoint untuk dasbor admin (wajib login) ---
 @app.post("/api/chat/kontak/{nomor_wa}/pesan")
-async def kirim_pesan_admin(nomor_wa: str, body: PesanAdmin):
+def kirim_pesan_admin(request: Request, nomor_wa: str, body: PesanAdmin):
+    validate_token(request)
     teks = clean_text(body.teks)
     if not teks:
         raise HTTPException(status_code=400, detail="Pesan tidak boleh kosong")
@@ -445,26 +745,37 @@ async def kirim_pesan_admin(nomor_wa: str, body: PesanAdmin):
 
 
 @app.post("/api/chat/kontak/{nomor_wa}/mode")
-async def ubah_mode(nomor_wa: str, body: UbahMode):
+def ubah_mode(request: Request, nomor_wa: str, body: UbahMode):
+    validate_token(request)
     if body.mode not in ("bot", "petugas"):
         raise HTTPException(status_code=400, detail="Mode harus 'bot' atau 'petugas'")
     set_mode(nomor_wa, body.mode)
     return {"status": "ok", "mode": body.mode}
 
 
-# --- Endpoint Chat untuk Dasbor ---
+# --- Endpoint Chat untuk Dasbor (alamat dengan atau tanpa /api sama-sama dilayani) ---
 @app.get("/chat/kontak")
-async def list_kontak(request: Request):
+@app.get("/api/chat/kontak")
+def list_kontak(request: Request):
     validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            # Daftar kontak dibentuk dari chat_logs (semua nomor yang pernah
+            # berkirim pesan), lalu digabung dengan kontak untuk mode percakapan.
+            # COLLATE disamakan karena kedua tabel memakai collation berbeda.
             cur.execute("""
-                SELECT DISTINCT k.nomor_wa, k.mode, 
-                       (SELECT COUNT(*) FROM chat_logs WHERE nomor_wa COLLATE utf8mb4_general_ci=k.nomor_wa COLLATE utf8mb4_general_ci AND pengirim='user') as belumDibaca,
-                       (SELECT pesan FROM chat_logs WHERE nomor_wa COLLATE utf8mb4_general_ci=k.nomor_wa COLLATE utf8mb4_general_ci ORDER BY created_at DESC LIMIT 1) as pesanTerakhir,
-                       (SELECT created_at FROM chat_logs WHERE nomor_wa COLLATE utf8mb4_general_ci=k.nomor_wa COLLATE utf8mb4_general_ci ORDER BY created_at DESC LIMIT 1) as waktu
-                FROM kontak k
+                SELECT c.nomor_wa,
+                       COALESCE(k.mode, 'bot') AS mode,
+                       COUNT(CASE WHEN c.pengirim = 'user' THEN 1 END) AS belumDibaca,
+                       MAX(c.created_at) AS waktu,
+                       (SELECT x.pesan FROM chat_logs x
+                         WHERE x.nomor_wa = c.nomor_wa
+                         ORDER BY x.created_at DESC, x.id DESC LIMIT 1) AS pesanTerakhir
+                FROM chat_logs c
+                LEFT JOIN kontak k
+                  ON k.nomor_wa COLLATE utf8mb4_general_ci = c.nomor_wa COLLATE utf8mb4_general_ci
+                GROUP BY c.nomor_wa, k.mode
                 ORDER BY waktu DESC
             """)
             rows = cur.fetchall()
@@ -488,7 +799,8 @@ async def list_kontak(request: Request):
 
 
 @app.get("/chat/kontak/{nomor_wa}/pesan")
-async def get_pesan_kontak(request: Request, nomor_wa: str):
+@app.get("/api/chat/kontak/{nomor_wa}/pesan")
+def get_pesan_kontak(request: Request, nomor_wa: str):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -510,14 +822,15 @@ async def get_pesan_kontak(request: Request, nomor_wa: str):
 
 
 @app.post("/chat/kontak/{nomor_wa}/dibaca")
-async def mark_read(request: Request, nomor_wa: str):
+@app.post("/api/chat/kontak/{nomor_wa}/dibaca")
+def mark_read(request: Request, nomor_wa: str):
     validate_token(request)
     return {"status": "ok"}
 
 
 # --- Autentikasi ---
 @app.post("/auth/login")
-async def login(req: AuthLogin):
+def login(req: AuthLogin):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -527,10 +840,12 @@ async def login(req: AuthLogin):
                 raise HTTPException(status_code=401, detail="Username atau password salah")
             if user['status'] != 'Aktif':
                 raise HTTPException(status_code=403, detail=f"Akun berstatus {user['status']}, hubungi Super Admin")
-            
+            if not JWT_SECRET:
+                raise HTTPException(status_code=500, detail="Server belum dikonfigurasi (JWT_SECRET kosong)")
+
             cur.execute("UPDATE pengguna SET terakhir_login=NOW() WHERE id=%s", (user['id'],))
             conn.commit()
-            
+
             payload = {"sub": user['username'], "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=JWT_EXPIRE_HOURS)}
             token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
             return {"token": token, "pengguna": {"username": user['username'], "nama": user['nama'], "email": user['email'], "peran": user['peran']}}
@@ -539,11 +854,11 @@ async def login(req: AuthLogin):
 
 
 @app.post("/auth/daftar")
-async def daftar(req: AuthDaftar):
+def daftar(req: AuthDaftar):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO pengguna (username, nama, email, password_hash, peran, status) VALUES (%s, %s, %s, %s, 'Petugas', 'Menunggu')", 
+            cur.execute("INSERT INTO pengguna (username, nama, email, password_hash, peran, status) VALUES (%s, %s, %s, %s, 'Petugas', 'Menunggu')",
                         (req.username, req.nama, req.email, bcrypt.hashpw(req.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')))
             conn.commit()
             return {"pesan": "Pendaftaran berhasil, menunggu persetujuan Super Admin."}
@@ -553,20 +868,80 @@ async def daftar(req: AuthDaftar):
         conn.close()
 
 
-# --- JWT Guard (Bypass untuk kemudahan dev lokal) ---
-def validate_token(request: Request):
-    return "admin"
+# --- Endpoint Dasbor (wajib login) ---
+@app.get("/api/dashboard")
+def dashboard(request: Request):
+    """Ringkasan dasbor: 2 query ringan, bukan mengunduh seluruh tabel."""
+    validate_token(request)
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(status_penanganan = 'Diproses'), 0) AS diproses,
+                       COALESCE(SUM(status_penanganan = 'Selesai'), 0) AS selesai,
+                       COALESCE(SUM(tingkat_urgensi = 'DARURAT'), 0) AS darurat
+                FROM pengaduan
+                """
+            )
+            kpi = cur.fetchone() or {}
 
+            cur.execute(
+                """
+                SELECT id, nomor_wa, nama_pelapor, kategori_kasus,
+                       tingkat_urgensi, status_penanganan, created_at
+                FROM pengaduan
+                ORDER BY created_at DESC, id DESC
+                LIMIT 5
+                """
+            )
+            baris = cur.fetchall()
 
-# --- Endpoint Dasbor (perlu login) ---
-class UpdateStatus(BaseModel):
-    status: str
-    catatan: str
-    petugas: str
+        def iso(dt):
+            return dt.isoformat() if dt else None
+
+        laporan_terbaru = [
+            {
+                "id": r["id"],
+                "judul": r["kategori_kasus"] or "Pengaduan baru",
+                "pelapor": r["nama_pelapor"] or r["nomor_wa"] or "-",
+                "tanggal": iso(r["created_at"]),
+                "status": r["status_penanganan"],
+                "tingkatUrgensi": r["tingkat_urgensi"],
+            }
+            for r in baris
+        ]
+
+        # Notifikasi penting: laporan darurat yang masih diproses
+        notifikasi = [
+            {
+                "id": f"darurat-{r['id']}",
+                "tipe": "darurat",
+                "teks": f"Laporan darurat dari {r['nama_pelapor'] or r['nomor_wa'] or 'pelapor'} perlu penanganan segera.",
+                "waktu": iso(r["created_at"]),
+                "tautan": f"/pengaduan/{r['id']}",
+            }
+            for r in baris
+            if r["tingkat_urgensi"] == "DARURAT" and r["status_penanganan"] == "Diproses"
+        ]
+
+        return {
+            "kpi": {
+                "total": int(kpi.get("total") or 0),
+                "diproses": int(kpi.get("diproses") or 0),
+                "selesai": int(kpi.get("selesai") or 0),
+                "darurat": int(kpi.get("darurat") or 0),
+            },
+            "laporanTerbaru": laporan_terbaru,
+            "notifikasi": notifikasi,
+        }
+    finally:
+        conn.close()
 
 
 @app.get("/api/pengaduan")
-async def list_pengaduan(request: Request, status: Optional[str] = None, kategori: Optional[str] = None):
+def list_pengaduan(request: Request, status: Optional[str] = None, kategori: Optional[str] = None):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -606,7 +981,7 @@ async def list_pengaduan(request: Request, status: Optional[str] = None, kategor
 
 
 @app.get("/api/pengaduan/{id}")
-async def detail_pengaduan(request: Request, id: int):
+def detail_pengaduan(request: Request, id: int):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -650,7 +1025,7 @@ async def detail_pengaduan(request: Request, id: int):
 
 
 @app.post("/api/pengaduan/{id}/status")
-async def update_status_pengaduan(request: Request, id: int, body: UpdateStatus):
+def update_status_pengaduan(request: Request, id: int, body: UpdateStatus):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -659,13 +1034,28 @@ async def update_status_pengaduan(request: Request, id: int, body: UpdateStatus)
             cur.execute("INSERT INTO riwayat_status (id_pengaduan, status, catatan, petugas) VALUES (%s, %s, %s, %s)",
                         (id, body.status, body.catatan, body.petugas))
             conn.commit()
-            return {"status": "ok", "pesan": "Status berhasil diupdate"}
+
+            # Pemberitahuan WhatsApp ke pelapor (hanya jika NOTIF_STATUS_WA=true)
+            notifikasi = False
+            if NOTIF_STATUS_WA and (body.status or "").strip().lower() in NOTIF_STATUS_DAFTAR:
+                try:
+                    cur.execute("SELECT nomor_wa, created_at FROM pengaduan WHERE id=%s", (id,))
+                    p = cur.fetchone()
+                    if p and p["nomor_wa"]:
+                        teks = teks_notifikasi_status(kode_pengaduan(id, p["created_at"]), body.status)
+                        notifikasi = kirim_fonnte(p["nomor_wa"], teks)
+                        if notifikasi:
+                            log_chat(p["nomor_wa"], "bot", teks)
+                except Exception as e:
+                    print(f"[NOTIF STATUS ERROR] {e}")
+
+            return {"status": "ok", "pesan": "Status berhasil diupdate", "notifikasiWa": notifikasi}
     finally:
         conn.close()
 
 
 @app.get("/api/chat_logs/{nomor_wa}")
-async def get_chat_logs(request: Request, nomor_wa: str):
+def get_chat_logs(request: Request, nomor_wa: str):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -690,7 +1080,7 @@ async def get_chat_logs(request: Request, nomor_wa: str):
 
 
 @app.get("/api/laporan")
-async def laporan(request: Request, tgl_mulai: Optional[str] = None, tgl_selesai: Optional[str] = None):
+def laporan(request: Request, tgl_mulai: Optional[str] = None, tgl_selesai: Optional[str] = None):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -707,11 +1097,11 @@ async def laporan(request: Request, tgl_mulai: Optional[str] = None, tgl_selesai
             cur.execute(f"SELECT kategori_kasus, COUNT(*) as jumlah FROM pengaduan {where_clause} GROUP BY kategori_kasus", params)
             rows_k = cur.fetchall()
             kategori = [{"nama": r["kategori_kasus"] or "Lainnya", "jumlah": r["jumlah"]} for r in rows_k]
-            
+
             cur.execute(f"SELECT DATE_FORMAT(created_at, '%%d %%b') as label, COUNT(*) as jumlah FROM pengaduan {where_clause} GROUP BY label ORDER BY MIN(created_at) ASC", params)
             rows_p = cur.fetchall()
             per_periode = [{"label": r["label"], "jumlah": r["jumlah"]} for r in rows_p]
-            
+
             cur.execute(f"SELECT status_penanganan, COUNT(*) as jumlah FROM pengaduan {where_clause} GROUP BY status_penanganan", params)
             rows_s = cur.fetchall()
             status_map = {r["status_penanganan"]: r["jumlah"] for r in rows_s}
@@ -736,7 +1126,7 @@ async def laporan(request: Request, tgl_mulai: Optional[str] = None, tgl_selesai
 
 
 @app.get("/api/pengguna")
-async def list_pengguna(request: Request):
+def list_pengguna(request: Request):
     validate_token(request)
     conn = get_db_connection()
     try:
@@ -763,8 +1153,8 @@ async def list_pengguna(request: Request):
 
 
 @app.post("/api/pengguna")
-async def tambah_pengguna_api(request: Request, body: dict):
-    validate_token(request)
+def tambah_pengguna_api(request: Request, body: dict):
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -774,18 +1164,18 @@ async def tambah_pengguna_api(request: Request, body: dict):
             password = body.get("password", "password123").strip()
             username = body.get("username", "").strip() or email.split("@")[0].replace(".", "_")
             password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-            
+
             cur.execute("SELECT id FROM pengguna WHERE email=%s OR username=%s", (email, username))
             if cur.fetchone():
                 raise HTTPException(status_code=400, detail="Email atau username sudah digunakan")
-                
+
             cur.execute("""
                 INSERT INTO pengguna (username, nama, email, password_hash, peran, status)
                 VALUES (%s, %s, %s, %s, %s, 'Aktif')
             """, (username, nama, email, password_hash, peran))
             conn.commit()
             id_baru = cur.lastrowid
-            
+
             return {
                 "id": id_baru,
                 "username": username,
@@ -801,20 +1191,22 @@ async def tambah_pengguna_api(request: Request, body: dict):
 
 
 @app.put("/api/pengguna/{id}")
-async def ubah_pengguna_api(request: Request, id: int, body: dict):
-    validate_token(request)
+def ubah_pengguna_api(request: Request, id: int, body: dict):
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             nama = body.get("nama", "").strip()
             email = body.get("email", "").strip()
             peran = body.get("peran", "Petugas").strip()
-            
+
             cur.execute("UPDATE pengguna SET nama=%s, email=%s, peran=%s WHERE id=%s", (nama, email, peran, id))
             conn.commit()
-            
+
             cur.execute("SELECT id, username, nama, email, peran, status, terakhir_login, created_at FROM pengguna WHERE id=%s", (id,))
             user = cur.fetchone()
+            if not user:
+                raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan")
             return {
                 "id": user["id"],
                 "username": user["username"],
@@ -830,8 +1222,8 @@ async def ubah_pengguna_api(request: Request, id: int, body: dict):
 
 
 @app.delete("/api/pengguna/{id}")
-async def hapus_pengguna_api(request: Request, id: int):
-    validate_token(request)
+def hapus_pengguna_api(request: Request, id: int):
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -843,8 +1235,8 @@ async def hapus_pengguna_api(request: Request, id: int):
 
 
 @app.patch("/api/pengguna/{id}/status")
-async def ubah_status_pengguna(request: Request, id: int, body: dict):
-    validate_token(request)
+def ubah_status_pengguna(request: Request, id: int, body: dict):
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -872,8 +1264,8 @@ async def ubah_status_pengguna(request: Request, id: int, body: dict):
 
 
 @app.post("/api/pengguna/{id}/reset-password")
-async def reset_password(request: Request, id: int, body: dict):
-    validate_token(request)
+def reset_password(request: Request, id: int, body: dict):
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -889,23 +1281,6 @@ async def reset_password(request: Request, id: int, body: dict):
 
 
 # --- QR WhatsApp realtime (proxy Fonnte) ---
-def _device_terhubung(j: dict) -> bool:
-    """True jika respons /device Fonnte menandakan device sudah terhubung."""
-    if not isinstance(j, dict):
-        return False
-    if j.get("device_status") in ("connect", "connected"):
-        return True
-    data = j.get("data")
-    if isinstance(data, list):
-        for d in data:
-            if isinstance(d, dict) and (
-                d.get("device_status") in ("connect", "connected")
-                or d.get("status") in ("connect", "connected")
-            ):
-                return True
-    return False
-
-
 def _normalisasi_qr(q):
     """Fonnte kadang mengembalikan base64 polos; tambahkan prefix agar bisa jadi src gambar."""
     if isinstance(q, str) and q and not q.startswith("data:") and not q.startswith("http") and len(q) > 200:
@@ -915,12 +1290,15 @@ def _normalisasi_qr(q):
 
 @app.get("/qr-status")
 @app.get("/api/qr-status")
-async def qr_status(request: Request, refresh: int = 0):
+def qr_status(request: Request, refresh: int = 0):
     """Proxy QR Fonnte untuk dasbor.
     QR disimpan di cache selama QR_TTL_DETIK agar polling frontend (tiap 3 detik)
     tidak meminta QR baru ke Fonnte terus-menerus. Tambahkan ?refresh=1 untuk
     memaksa QR baru (tetap ada jeda minimal 5 detik).
     Return {status, wa_status, qr, qr_link}."""
+    # QR = kunci pairing WhatsApp. Wajib login, kalau tidak siapa pun bisa
+    # memindai QR dan membajak nomor WA dinas.
+    validate_token(request)
     token = os.getenv("FONNTE_TOKEN", "")
     if not token:
         return {"status": "error", "wa_status": "offline", "qr": None, "qr_link": None,

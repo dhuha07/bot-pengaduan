@@ -8,3 +8,6 @@ insert_admin.py
 tes_lengkap.py
 buat_superadmin.py
 cek_db.py
+
+.vercel
+.env*

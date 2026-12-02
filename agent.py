@@ -13,7 +13,6 @@ from langchain_core.messages import AIMessage
 
 # 1. Ambil data dari file .env
 load_dotenv()
-
 # Parsing daftar API Keys dari .env (bisa 1 token, bisa 2+ dipisahkan koma)
 GEMINI_KEYS = [k.strip() for k in os.getenv("GEMINI_KEYS", "").split(",") if k.strip()]
 
@@ -117,6 +116,10 @@ Setiap kali merespons, keluaran HARUS dalam format JSON tunggal yang valid:
   "status_validasi": "VALID_SIAP_TINDAK / UNVERIFIED_NEED_LOCATION / TERUSKAN_KE_PETUGAS / IGNORE",
   "balasan_wa": "Teks pesan balasan dari AMARA yang akan dikirim langsung ke WhatsApp pelapor"
 }
+ATURAN STATUS LAPORAN: Jangan pernah menyebutkan atau menebak status laporan
+(selesai, diproses, ditolak) dari dirimu sendiri. Jika pelapor menanyakan
+perkembangan atau status laporannya, minta mereka mengetik "cek status laporan",
+karena status hanya boleh diberikan dari data resmi petugas.
 """
 
 # 4. Fungsi Node Menggunakan Auto-Fallback Token
