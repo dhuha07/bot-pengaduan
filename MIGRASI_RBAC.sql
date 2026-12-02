@@ -1,0 +1,2 @@
+ALTER TABLE pengaduan ADD COLUMN petugas_username VARCHAR(100) DEFAULT NULL;
+ALTER TABLE kontak ADD COLUMN petugas_username VARCHAR(100) DEFAULT NULL;

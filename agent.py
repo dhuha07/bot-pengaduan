@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from typing import Annotated
 from typing_extensions import NotRequired, TypedDict  # Import NotRequired agar State tidak error
@@ -122,6 +123,13 @@ perkembangan atau status laporannya, minta mereka mengetik "cek status laporan",
 karena status hanya boleh diberikan dari data resmi petugas.
 """
 
+# 3. Output Guard (Filter data sensitif dari AI)
+def output_guard(text: str) -> str:
+    # Sensor NIK (16 digit) dan Nomor HP (08xx)
+    text = re.sub(r'\b\d{16}\b', '[SENSOR:NIK]', text)
+    text = re.sub(r'\b08\d{8,11}\b', '[SENSOR:HP]', text)
+    return text
+
 # 4. Fungsi Node Menggunakan Auto-Fallback Token
 def chatbot_node(state: State):
     chat_history = state["messages"]
@@ -165,7 +173,7 @@ def chatbot_node(state: State):
             print(f"[⏱️ RESPONSE TIME] {elapsed_ms} ms")
             print(f"[✅ GEMINI SUCCESS] Menggunakan Token Index-{index}")
             
-            ai_message = AIMessage(content=response.text)
+            ai_message = AIMessage(content=output_guard(response.text))
             
             # Mengembalikan messages dan response_time_ms dengan aman
             return {
