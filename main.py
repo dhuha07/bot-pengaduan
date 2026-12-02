@@ -259,6 +259,73 @@ def clean_text(raw: str) -> str:
 
 
 # ---------------------------------------------------------------
+# Penetapan pemilik percakapan (dasar pembatasan akses / IDOR)
+# ---------------------------------------------------------------
+def _tandai_pemilik_chat(username: str, nomor_wa: str, petugas: str) -> None:
+    """Catat petugas yang menangani percakapan ini.
+    Tidak menimpa pemilik yang sudah ada supaya tidak saling rebut."""
+    try:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE kontak SET petugas_username=%s "
+                    "WHERE nomor_wa=%s AND petugas_username IS NULL",
+                    (username, nomor_wa),
+                )
+                cur.execute(
+                    "UPDATE pengaduan SET petugas_username=%s "
+                    "WHERE nomor_wa=%s AND petugas_username IS NULL",
+                    (username, nomor_wa),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[RBAC WARNING] gagal menandai pemilik chat: {type(e).__name__}")
+
+
+# ---------------------------------------------------------------
+# Kontrol akses data percakapan (mencegah IDOR)
+# ---------------------------------------------------------------
+def _pastikan_berhak_akses_chat(username: str, nomor_wa: str) -> None:
+    """Super Admin bebas. Petugas hanya boleh membuka percakapan yang
+    ditugaskan kepadanya (kolom petugas_username pada kontak/pengaduan),
+    atau percakapan yang belum ditugaskan (belum ada pemilik)."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username,))
+            u = cur.fetchone()
+            if u and u["peran"] == "Super Admin":
+                return
+
+            cur.execute("SELECT petugas_username FROM kontak WHERE nomor_wa=%s", (nomor_wa,))
+            k = cur.fetchone()
+            if k and k["petugas_username"]:
+                if k["petugas_username"] != username:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Percakapan ini ditangani petugas lain",
+                    )
+                return
+
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM pengaduan "
+                "WHERE nomor_wa=%s AND petugas_username IS NOT NULL "
+                "AND petugas_username<>%s",
+                (nomor_wa, username),
+            )
+            if (cur.fetchone() or {}).get("n", 0) > 0:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Percakapan ini ditangani petugas lain",
+                )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------
 # Pemeriksaan login (JWT)
 # ---------------------------------------------------------------
 def validate_token(request: Request) -> str:
@@ -853,13 +920,15 @@ async def whatsapp_webhook(request: Request):
 # --- Endpoint untuk dasbor admin (wajib login) ---
 @app.post("/api/chat/kontak/{nomor_wa}/pesan")
 def kirim_pesan_admin(request: Request, nomor_wa: str, body: PesanAdmin):
-    validate_token(request)
+    username = validate_token(request)
+    _pastikan_berhak_akses_chat(username, nomor_wa)
     teks = clean_text(body.teks)
     if not teks:
         raise HTTPException(status_code=400, detail="Pesan tidak boleh kosong")
 
     # Petugas membalas: ambil alih percakapan agar bot berhenti menjawab
     set_mode(nomor_wa, "petugas")
+    _tandai_pemilik_chat(username, nomor_wa, body.petugas or username)
     terkirim = kirim_fonnte(nomor_wa, teks)
     log_chat(nomor_wa, "admin", teks)
 
@@ -873,10 +942,13 @@ def kirim_pesan_admin(request: Request, nomor_wa: str, body: PesanAdmin):
 
 @app.post("/api/chat/kontak/{nomor_wa}/mode")
 def ubah_mode(request: Request, nomor_wa: str, body: UbahMode):
-    validate_token(request)
+    username = validate_token(request)
+    _pastikan_berhak_akses_chat(username, nomor_wa)
     if body.mode not in ("bot", "petugas"):
         raise HTTPException(status_code=400, detail="Mode harus 'bot' atau 'petugas'")
     set_mode(nomor_wa, body.mode)
+    if body.mode == "petugas":
+        _tandai_pemilik_chat(username, nomor_wa, username)
     return {"status": "ok", "mode": body.mode}
 
 
@@ -928,7 +1000,8 @@ def list_kontak(request: Request):
 @app.get("/chat/kontak/{nomor_wa}/pesan")
 @app.get("/api/chat/kontak/{nomor_wa}/pesan")
 def get_pesan_kontak(request: Request, nomor_wa: str):
-    validate_token(request)
+    username = validate_token(request)
+    _pastikan_berhak_akses_chat(username, nomor_wa)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
