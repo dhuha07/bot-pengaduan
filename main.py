@@ -1,8 +1,4 @@
-
-from html import escape
-
-def safe_html(text: str) -> str:
-    return escape(text)
+import ssl
 import datetime
 import hmac
 import json
@@ -10,6 +6,11 @@ import os
 import re
 import time
 from typing import Optional
+
+from html import escape
+
+def safe_html(text: str) -> str:
+    return escape(text)
 
 import bcrypt
 import jwt
@@ -20,6 +21,31 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+
+# ===============================================================
+# Rate limit login sederhana (memori lokal; cukup untuk 1 instance)
+# ===============================================================
+_login_attempts: dict[str, list[float]] = {}
+MAX_LOGIN_ATTEMPTS = 5          # per jendela
+LOGIN_WINDOW_SECONDS = 300      # 5 menit
+LOGIN_LOCKOUT_SECONDS = 600     # 10 menit lockout setelah kelebihan
+
+def _check_rate_limit_login(identifier: str) -> None:
+    now = time.time()
+    history = _login_attempts.get(identifier, [])
+    # Bersihkan entri yang sudah lewat jendela
+    history = [t for t in history if now - t < LOGIN_WINDOW_SECONDS]
+    _login_attempts[identifier] = history
+    if len(history) >= MAX_LOGIN_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Terlalu banyak percobaan login. Coba lagi dalam 10 menit.",
+        )
+
+def _record_login_attempt(identifier: str) -> None:
+    now = time.time()
+    _login_attempts.setdefault(identifier, []).append(now)
+
 
 load_dotenv()
 
@@ -45,10 +71,27 @@ app.add_middleware(
 )
 
 
+# ===============================================================
+# CSP ketat: default-src 'self'; script/style hanya self/unsafe-inline
+# (unsafe-inline untuk Tailwind runtime; upgrade ke nonce lebih baik)
+# ===============================================================
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
-    response.headers["Content-Security-Policy"] = "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:;"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "font-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self';"
+    )
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
 
@@ -109,25 +152,88 @@ class UpdateStatus(BaseModel):
     petugas: str = Field(min_length=1, max_length=100)
 
 
+# ===============================================================
+# SSL WAJIB: koneksi database tidak boleh tanpa TLS (cegah sniffing).
+# Aiven dan hampir semua MySQL terkelola mendukung TLS. Server lokal
+# (localhost / 127.0.0.1) dikecualikan karena TLS-nya tidak penting
+# dan sering tidak dikonfigurasi.
+# ===============================================================
+def _ssl_context_db():
+    """Bangun SSLContext untuk koneksi MySQL.
+
+    Urutan sumber sertifikat:
+      1. DB_SSL_CA   -> isi sertifikat CA sebagai teks (cara termudah di Vercel)
+      2. file yang ditunjuk DB_SSL_CA_FILE (bawaan: ca.pem di folder yang sama)
+      3. tanpa CA -> tetap pakai TLS, sertifikat TIDAK diverifikasi
+
+    Kembalikan None hanya jika DB_SSL_MODE=disable secara eksplisit
+    ATAU host-nya lokal (localhost / 127.0.0.1 / ::1).
+    """
+    mode = os.getenv("DB_SSL_MODE", "").strip().lower()
+    host = os.getenv("DB_HOST", "localhost").strip().lower()
+
+    if mode == "disable":
+        print("[DB WARNING] DB_SSL_MODE=disable: koneksi database TANPA enkripsi")
+        return None
+    if host in ("localhost", "127.0.0.1", "::1", ""):
+        return None
+
+    ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+
+    ca_teks = os.getenv("DB_SSL_CA", "").strip()
+    if not ca_teks:
+        jalur = os.getenv(
+            "DB_SSL_CA_FILE",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca.pem"),
+        )
+        if os.path.isfile(jalur):
+            try:
+                with open(jalur, "r", encoding="utf-8") as f:
+                    ca_teks = f.read().strip()
+            except OSError as e:
+                print(f"[DB WARNING] ca.pem tidak terbaca: {type(e).__name__}")
+
+    if ca_teks:
+        try:
+            ctx.load_verify_locations(cadata=ca_teks)
+        except (ssl.SSLError, ValueError) as e:
+            # Jangan diam-diam turun ke mode tidak terverifikasi tanpa jejak.
+            print(f"[DB WARNING] CA tidak valid ({type(e).__name__}), TLS tanpa verifikasi")
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    else:
+        print("[DB WARNING] CA tidak tersedia: TLS aktif tetapi sertifikat tidak diverifikasi")
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 def get_db_connection():
-    """Koneksi MySQL. Fallback ke localhost jika host utama gagal."""
+    """Koneksi MySQL. Gagal keras jika tidak bisa; tidak ada fallback diam-diam."""
     host = os.getenv("DB_HOST", "localhost")
     user = os.getenv("DB_USER", "root")
     password = os.getenv("DB_PASSWORD", "")
     database = os.getenv("DB_NAME", "db_pengaduan")
     port = int(os.getenv("DB_PORT", "3306"))
 
+    konfig = dict(
+        host=host,
+        user=user,
+        password=password,
+        database=database,
+        port=port,
+        charset="utf8mb4",
+        connect_timeout=5,
+        cursorclass=pymysql.cursors.DictCursor,
+    )
+
+    ctx = _ssl_context_db()
+    if ctx is not None:
+        konfig["ssl"] = ctx
+
     try:
-        return pymysql.connect(
-            host=host,
-            user=user,
-            password=password,
-            database=database,
-            port=port,
-            charset="utf8mb4",
-            connect_timeout=5,
-            cursorclass=pymysql.cursors.DictCursor
-        )
+        return pymysql.connect(**konfig)
     except Exception as e:
         # Jangan fallback ke localhost root tanpa password: di produksi itu
         # berarti menyambung ke DB lain secara diam-diam. Gagal saja.
@@ -830,15 +936,24 @@ def mark_read(request: Request, nomor_wa: str):
 
 # --- Autentikasi ---
 @app.post("/auth/login")
-def login(req: AuthLogin):
+def login(request: Request, req: AuthLogin):
+    # Kunci rate limit berdasarkan username + alamat IP
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or "unknown"
+    identifier = f"{req.username.lower()}|{ip}"
+
+    _check_rate_limit_login(identifier)
+
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM pengguna WHERE username=%s OR email=%s", (req.username, req.username))
             user = cur.fetchone()
             if not user or not bcrypt.checkpw(req.password.encode('utf-8'), user['password_hash'].encode('utf-8')):
+                _record_login_attempt(identifier)
+                # Pesan disamakan agar tidak membocorkan apakah username ada
                 raise HTTPException(status_code=401, detail="Username atau password salah")
             if user['status'] != 'Aktif':
+                _record_login_attempt(identifier)
                 raise HTTPException(status_code=403, detail=f"Akun berstatus {user['status']}, hubungi Super Admin")
             if not JWT_SECRET:
                 raise HTTPException(status_code=500, detail="Server belum dikonfigurasi (JWT_SECRET kosong)")
@@ -846,7 +961,10 @@ def login(req: AuthLogin):
             cur.execute("UPDATE pengguna SET terakhir_login=NOW() WHERE id=%s", (user['id'],))
             conn.commit()
 
-            payload = {"sub": user['username'], "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=JWT_EXPIRE_HOURS)}
+            # Login berhasil: bersihkan riwayat kegagalan
+            _login_attempts.pop(identifier, None)
+
+            payload = {"sub": user['username'], "peran": user['peran'], "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=JWT_EXPIRE_HOURS)}
             token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
             return {"token": token, "pengguna": {"username": user['username'], "nama": user['nama'], "email": user['email'], "peran": user['peran']}}
     finally:
@@ -1056,7 +1174,7 @@ def update_status_pengaduan(request: Request, id: int, body: UpdateStatus):
 
 @app.get("/api/chat_logs/{nomor_wa}")
 def get_chat_logs(request: Request, nomor_wa: str):
-    validate_token(request)
+    wajib_super_admin(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -1127,10 +1245,15 @@ def laporan(request: Request, tgl_mulai: Optional[str] = None, tgl_selesai: Opti
 
 @app.get("/api/pengguna")
 def list_pengguna(request: Request):
-    validate_token(request)
+    username_pemanggil = validate_token(request)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT peran FROM pengguna WHERE username=%s", (username_pemanggil,))
+            row_peran = cur.fetchone()
+            if not row_peran or row_peran["peran"] != "Super Admin":
+                raise HTTPException(status_code=403, detail="Hanya Super Admin yang boleh melihat daftar pengguna")
+
             cur.execute("SELECT id, username, nama, email, peran, status, terakhir_login, created_at FROM pengguna ORDER BY created_at DESC")
             rows = cur.fetchall()
             return {
